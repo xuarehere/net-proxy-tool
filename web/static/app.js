@@ -187,6 +187,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch("/api/config?t=" + Date.now());
       if (!res.ok) throw new Error(t("loadConfig") + res.status);
       appConfig = await res.json();
+      const demoBanner = document.getElementById("demo-sandbox-banner");
+      if (demoBanner) {
+        demoBanner.hidden = !appConfig.demo_mode;
+      }
       renderAll();
       loadLocalGatewayState();
       setupReady = true;

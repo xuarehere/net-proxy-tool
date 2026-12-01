@@ -43,10 +43,12 @@ from web import node_probe
 from web import node_baseline
 from web import diagnostics
 from web import messages
+from web import demo_sandbox
 from web.local_gateway import LocalGateway
 from web.ssh_askpass import password_environment
 
 CONFIG_WRITE_LOCK = threading.RLock()
+DEMO_MODE = demo_sandbox.is_demo_mode()
 REQUEST_TIMEOUT_SECONDS = 60
 MAX_JSON_BODY_BYTES = 1024 * 1024
 MAX_DRAIN_BYTES = 4 * 1024 * 1024
@@ -325,6 +327,12 @@ def allowed_host_names():
     return names
 
 
+def is_allowed_host(hostname):
+    if hostname in allowed_host_names():
+        return True
+    return DEMO_MODE and demo_sandbox.demo_allowed_host(hostname)
+
+
 def host_addresses():
     """The addresses of this machine, with the loopback ones marked.
 
@@ -413,6 +421,8 @@ def resolve_access_token(bind_host):
     configured = (os.environ.get(ACCESS_TOKEN_ENV) or "").strip()
     if configured:
         return configured, True
+    if DEMO_MODE:
+        return "", False
     if is_loopback_client(bind_host):
         return "", False
     return secrets.token_urlsafe(32), True
@@ -1012,15 +1022,17 @@ def validate_client(target, cfg=None):
 def apply_node_proxy(target, action, cfg):
     """Journal the baseline before writing, then verify using the same execution identity."""
     require_execution_identity(target)
-    mode = node_ssh_identity(target)[0]
-    if mode == "local" and os.name == "nt":
-        return {"returncode": 1, "managed_state": "unknown", "error": "Windows 本机请使用单命令或 PowerShell 会话代理"}
     if action not in ("on", "off"):
         raise ValueError("无效的节点操作")
     bound = (target.get("applied_gateway_id") or target.get("bound_gateway_id")) if action == "off" else target.get("bound_gateway_id")
     gateway = resolve_gateway_info(cfg, bound) if bound else {}
     if action == "on" and not gateway:
         raise ValueError("开启前必须选择并保存此节点的网关绑定。")
+    if DEMO_MODE:
+        return demo_sandbox.demo_apply_node_proxy(target, action, gateway)
+    mode = node_ssh_identity(target)[0]
+    if mode == "local" and os.name == "nt":
+        return {"returncode": 1, "managed_state": "unknown", "error": "Windows 本机请使用单命令或 PowerShell 会话代理"}
     result = {"action": action, "node_id": target.get("id"), "access_mode": mode,
               "returncode": 1, "managed_state": "unknown"}
     try:
@@ -1231,6 +1243,8 @@ def check_node_http(target, gateway=None, target_url=None):
     return result
 
 def check_node_requests(target, gateway, target_url):
+    if DEMO_MODE:
+        return demo_sandbox.demo_check_node_requests(target, gateway, target_url)
     gateway = gateway or {}
     ordinary = check_node_http(target, target_url=target_url)
     explicit = check_node_http(target, gateway, target_url) if gateway else {
@@ -1327,7 +1341,8 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        frame_policy = "frame-ancestors 'self' https://huggingface.co https://*.hf.space" if DEMO_MODE else "frame-ancestors 'none'"
+        self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; {frame_policy}; base-uri 'none'; form-action 'self'")
         super().end_headers()
 
     def send_json(self, data, status_code=200):
@@ -1427,12 +1442,12 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
                 raise ValueError()
             allowed = allowed_host_names() | {self.connection.getsockname()[0]}
             # A published container port can be forwarded from a different local IP.
-            if parsed.hostname not in allowed:
+            if parsed.hostname not in allowed and not (DEMO_MODE and demo_sandbox.demo_allowed_host(parsed.hostname)):
                 raise ValueError()
             origin = self.headers.get("Origin")
             if origin and origin.lower() not in ("http://" + host.lower(), "https://" + host.lower()):
                 raise ValueError()
-            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            if self.headers.get("Sec-Fetch-Site") == "cross-site" and not (DEMO_MODE and self.command == "GET"):
                 raise ValueError()
         except ValueError:
             self.close_connection = True
@@ -1482,12 +1497,13 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
         if path == "/api/health":
             token = os.environ.get("NET_PROXY_INSTANCE_TOKEN", "")
             self.send_json({"status": "ok", "version": VERSION, "service": "net-proxy-tool",
+                            "demo_mode": DEMO_MODE,
                             "pid": os.getpid(), "instance_id": hashlib.sha256(token.encode()).hexdigest() if token else ""})
             return
 
         if path == "/api/config":
             cfg = load_config()
-            self.send_json(dict(cfg, clients=[node_public_state(node) for node in cfg.get("clients", [])], default_test_url=DEFAULT_TEST_URL))
+            self.send_json(dict(cfg, clients=[node_public_state(node) for node in cfg.get("clients", [])], default_test_url=DEFAULT_TEST_URL, demo_mode=DEMO_MODE))
             return
 
         if path == "/api/audit-logs":
@@ -1572,6 +1588,9 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
 
     def handle_shutdown(self):
         self.read_json_body()
+        if DEMO_MODE:
+            self.send_json({"success": False, "error": "Shutdown disabled in public demo sandbox"}, 403)
+            return
         expected = os.environ.get("NET_PROXY_INSTANCE_TOKEN")
         supplied = self.headers.get("X-Net-Proxy-Token", "")
         if not ipaddress.ip_address(self.client_address[0]).is_loopback or not expected or not hmac.compare_digest(supplied, expected):
@@ -1622,6 +1641,13 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
         proxy = gateway_url({"host": host, "port": port, "protocol": protocol})
         url = req_json.get("target_url") or DEFAULT_TEST_URL
         diagnostic_url(url)
+        if DEMO_MODE:
+            if not demo_sandbox.is_safe_demo_probe_url(url):
+                raise ValueError("Demo Sandbox only allows public HTTP/HTTPS target URLs.")
+            if demo_sandbox.is_simulated_host(host):
+                result = demo_sandbox.demo_probe_result(url, proxy)
+                self.send_json(dict(result, success=True, online=True))
+                return
         result = check_http_target("HTTP probe", url, proxy)
         online = result["status"] == "online"
         self.send_json(dict(result, success=online, online=online))
@@ -1629,6 +1655,9 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
     def handle_test_host(self):
         req_json = self.read_json_body()
         host, port = validate_host_port(req_json.get("host"), req_json.get("port", 22))
+        if DEMO_MODE:
+            self.send_json(demo_sandbox.demo_test_host(host, port))
+            return
         ok, rtt_or_err = check_tcp_port(host, port, timeout=2.0)
         self.send_json({"success": True, "online": ok, "latency_ms": rtt_or_err if ok else None, "error": None if ok else str(rtt_or_err)})
 
@@ -1640,6 +1669,9 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
         3. Real credential authentication test (Password via ASKPASS or Key via BatchMode)
         """
         req_json = preflight_target(self.read_json_body())
+        if DEMO_MODE:
+            self.send_json(demo_sandbox.demo_preflight(req_json))
+            return
         host = req_json.get("host", "").strip()
         port = int(req_json.get("port") or 22)
         access_mode = req_json.get("access_mode", "ssh").strip().lower()
@@ -2204,7 +2236,15 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
         cfg = load_config()
         gw = resolve_gateway_info(cfg, payload.get("gateway_id"))
         proxy = gateway_url(gw)
-        result = run_diagnostic_request(request, proxy)
+        if DEMO_MODE:
+            if not demo_sandbox.is_safe_demo_probe_url(request["url"]):
+                raise ValueError("Demo Sandbox only allows public HTTP/HTTPS target URLs.")
+            if demo_sandbox.is_simulated_host(gw.get("host")):
+                result = demo_sandbox.demo_probe_result(request["url"], proxy)
+            else:
+                result = run_diagnostic_request(request, proxy)
+        else:
+            result = run_diagnostic_request(request, proxy)
         localized_result = dict(result)
         if localized_result.get("error"):
             localized_result["error"] = messages.localize(localized_result["error"], language)
@@ -2233,16 +2273,20 @@ class ProxyConsoleHandler(SimpleHTTPRequestHandler):
         self.wfile.flush()
 
 
-def run_server(port=None, bind=None):
+def run_server(port=None, bind=None, demo=None):
+    global DEMO_MODE
+    DEMO_MODE = demo_sandbox.is_demo_mode(demo)
+    if DEMO_MODE:
+        demo_sandbox.init_demo_environment(start_local_gateway)
     cfg = load_config()
-    port = port if port is not None else int(cfg.get("web_port", 8899))
+    port = port if port is not None else int(os.environ.get("PORT") or cfg.get("web_port", 8899))
     host = bind or os.environ.get("NET_PROXY_BIND", "127.0.0.1")
     token, required = resolve_access_token(host)
     ACCESS.update(token=token, required=required)
     warning = config_permission_warning()
     if warning:
         print(warning, file=sys.stderr, flush=True)
-    if any(item.get("id") == "local-gateway" for item in cfg.get("gateways", [])):
+    if not DEMO_MODE and any(item.get("id") == "local-gateway" for item in cfg.get("gateways", [])):
         # The operator kept the observation gateway, so it runs again with a fresh port.
         try:
             record = start_local_gateway()
@@ -2254,6 +2298,8 @@ def run_server(port=None, bind=None):
                 type(exc).__name__), file=sys.stderr, flush=True)
     with ThreadingHTTPServer((host, port), ProxyConsoleHandler) as httpd:
         print(f"net-proxy-tool | http://{host}:{httpd.server_port}", flush=True)
+        if DEMO_MODE:
+            print("net-proxy-tool | zero-login demo sandbox active", flush=True)
         if required and not ACCESS["printed"]:
             ACCESS["printed"] = True
             print("net-proxy-tool | access link: http://{}:{}/?token={}".format(
@@ -2269,9 +2315,10 @@ def main():
     parser.add_argument("legacy_port", nargs="?", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int)
     parser.add_argument("--bind", help="Listen address (default: 127.0.0.1)")
+    parser.add_argument("--demo", action="store_true", help="Run zero-login public demo sandbox")
     args = parser.parse_args()
     try:
-        run_server(args.port if args.port is not None else args.legacy_port, args.bind)
+        run_server(args.port if args.port is not None else args.legacy_port, args.bind, demo=True if args.demo else None)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"net-proxy-tool: {exc}\n")
 
