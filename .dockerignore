@@ -10,6 +10,7 @@ sdk/**
 web/**
 !web/__init__.py
 !web/server.py
+!web/demo_sandbox.py
 !web/ssh_askpass.py
 !web/node_baseline.py
 !web/node_probe.py
